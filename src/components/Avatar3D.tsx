@@ -308,9 +308,40 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
     const morphMeshes: MorphMap = {};
     const bones: Record<string, THREE.Bone> = {};
 
-    const restBones: { bone: THREE.Bone; rest: THREE.Quaternion }[] = [];
+    const armRestBones: { bone: THREE.Bone; rest: THREE.Quaternion }[] = [];
+    /* poseRest declarado no escopo do efeito para uso no carregamento */
+    const armAxis = new THREE.Vector3(0, 0, 1);
+
+    /**
+     * Abaixa os braços da T-pose para uma postura natural.
+     * amount: 0 = T-pose, 1 = braços totalmente ao lado do corpo.
+     */
+    const applyArmPose = (amount: number, t: number) => {
+      const left = bones['LeftArm'];
+      const right = bones['RightArm'];
+      if (left && poseRest['LeftArm']) {
+        const q = new THREE.Quaternion().setFromAxisAngle(armAxis, -0.92 * amount);
+        left.quaternion.copy(poseRest['LeftArm']).multiply(q);
+      }
+      if (right && poseRest['RightArm']) {
+        const q = new THREE.Quaternion().setFromAxisAngle(armAxis, 0.92 * amount);
+        right.quaternion.copy(poseRest['RightArm']).multiply(q);
+      }
+      // Cotovelos levemente dobrados, mãos à frente do corpo
+      const foreL = bones['LeftForeArm'];
+      const foreR = bones['RightForeArm'];
+      if (foreL && poseRest['LeftForeArm']) {
+        const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.35, 0.25, 0.1));
+        foreL.quaternion.copy(poseRest['LeftForeArm']).multiply(q);
+      }
+      if (foreR && poseRest['RightForeArm']) {
+        const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.35, -0.25, -0.1));
+        foreR.quaternion.copy(poseRest['RightForeArm']).multiply(q);
+      }
+    };
     const tmpQuat = new THREE.Quaternion();
     const axisZ = new THREE.Vector3(0, 0, 1);
+    const poseRest: Record<string, THREE.Quaternion> = {};
     let headRest: THREE.Quaternion | null = null;
     let neckRest: THREE.Quaternion | null = null;
     let spineRest: THREE.Quaternion | null = null;
@@ -342,33 +373,35 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
           }
           if (mesh.isMesh && mesh.morphTargetDictionary) {
             const dict = mesh.morphTargetDictionary;
-            if (obj.name === 'EyeLeft') { morphMeshes.eyeLeft = [mesh]; return; }
-            if (obj.name === 'EyeRight') { morphMeshes.eyeRight = [mesh]; return; }
-            if (obj.name === 'Wolf3D_Teeth' || dict.jawOpen !== undefined) {
-              if (obj.name === 'Wolf3D_Teeth') {
-                morphMeshes.teeth = [mesh];
-                return;
-              }
-            }
-            if (dict.eyeBlinkLeft !== undefined || dict.viseme_aa !== undefined) {
-              morphMeshes.face = morphMeshes.face ?? [];
-              morphMeshes.face.push(mesh);
-            } else if (dict.eyesClosed !== undefined) {
+            // Globo ocular (movimentos de olhar) e pálpebras
+            if (obj.name === 'Eye_Mesh') {
+              // O globo ocular é único (olho esquerdo + direito no mesmo mesh)
+              morphMeshes.eyeLeft = [mesh];
+              morphMeshes.eyeRight = [mesh];
               morphMeshes.eyes = morphMeshes.eyes ?? [];
               morphMeshes.eyes.push(mesh);
             }
-            return;
+            if (obj.name === 'EyeAO_Mesh' || obj.name === 'Eyelash_Mesh') {
+              morphMeshes.face = morphMeshes.face ?? [];
+              if (!morphMeshes.face.includes(mesh)) morphMeshes.face.push(mesh);
+            }
+            if (obj.name === 'Head_Mesh') {
+              morphMeshes.face = morphMeshes.face ?? [];
+              morphMeshes.face.push(mesh);
+            }
+            if (obj.name === 'Teeth_Mesh' || obj.name === 'Tongue_Mesh') {
+              morphMeshes.teeth = morphMeshes.teeth ?? [];
+              morphMeshes.teeth.push(mesh);
+            }
           }
+
           if (mesh.isMesh) {
             mesh.frustumCulled = false;
-            const mat = mesh.material as THREE.MeshStandardMaterial;
-            const mats = (Array.isArray(mat) ? mat : [mat]) as THREE.MeshStandardMaterial[];
             const maxAniso = renderer.capabilities.getMaxAnisotropy();
+            const mats = (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) as THREE.MeshStandardMaterial[];
 
             mats.forEach((m) => {
               if (!m) return;
-
-              // Texturas de alta definição com filtragem anisotrópica e gamma correto
               ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap'].forEach((key) => {
                 const tex = (m as unknown as Record<string, THREE.Texture | null>)[key];
                 if (tex && tex.isTexture) {
@@ -382,56 +415,36 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
                 }
               });
 
-              // Esconde os óculos do avatar base
-              if (obj.name.toLowerCase().includes('glasses')) obj.visible = false;
+              const n = obj.name;
 
-              const isSkin = obj.name === 'Wolf3D_Head' || obj.name === 'Wolf3D_Body';
-
-              // Pele: resposta macia (subsuperfície aproximada) + brilho natural
-              if (isSkin) {
-                m.roughness = 0.52;
+              // Pele realista: brilho difuso, sem aparência de plástico
+              if (n === 'Head_Mesh' || n === 'Body_Mesh') {
+                m.roughness = 0.62;
                 m.metalness = 0.0;
-                m.envMapIntensity = 0.5;
-                m.normalScale?.set(1.25, 1.25);
-                // remove tinta avermelhada residual da textura base
-                m.emissive = new THREE.Color(0xf3dccd);
-                m.emissiveIntensity = 0.22;
+                m.envMapIntensity = 0.45;
+                m.normalScale?.set(1.1, 1.1);
+                m.color.setHex(0xffffff);
               }
 
-              // Olhos: úmidos, especulares
-              if (obj.name === 'EyeLeft' || obj.name === 'EyeRight') {
-                m.roughness = 0.04;
+              // Olhos úmidos
+              if (n === 'Eye_Mesh') {
+                m.roughness = 0.06;
                 m.metalness = 0.0;
-                m.envMapIntensity = 2.0;
+                m.envMapIntensity = 1.8;
               }
 
-              // Dentes: esmalte
-              if (obj.name === 'Wolf3D_Teeth') {
-                m.roughness = 0.18;
-                m.envMapIntensity = 1.2;
+              // Cílios e sombra dos olhos (alpha)
+              if (n === 'Eyelash_Mesh' || n === 'EyeAO_Mesh') {
+                m.transparent = true;
+                m.depthWrite = false;
+                m.alphaTest = 0.05;
+                m.roughness = 0.5;
               }
 
-              // Cabelo: fios com brilho de cetim
-              if (obj.name === 'Wolf3D_Hair') {
-                m.roughness = 0.3;
-                m.metalness = 0.04;
-                m.envMapIntensity = 0.85;
-                m.normalScale?.set(1.4, 1.4);
-              }
-
-              // Roupa: tecido vinho fosco (sem aspecto de látex)
-              if (obj.name.includes('Outfit') && !obj.name.includes('Footwear')) {
-                m.color.setHex(0x5c0a17);
-                m.roughness = 0.68;
-                m.metalness = 0.0;
-                m.envMapIntensity = 0.35;
-              }
-
-              // Sapatos
-              if (obj.name.includes('Footwear')) {
-                m.roughness = 0.55;
-                m.metalness = 0.05;
-                m.color.setHex(0x1a1013);
+              // Dentes e língua
+              if (n === 'Teeth_Mesh' || n === 'Tongue_Mesh') {
+                m.roughness = n === 'Teeth_Mesh' ? 0.2 : 0.5;
+                m.envMapIntensity = 1.0;
               }
 
               m.needsUpdate = true;
@@ -439,13 +452,98 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
           }
         });
 
-        // Guarda a pose de repouso dos braços para animar sem deformar
+        // Pose de descanso: braços caem naturalmente junto ao corpo (sem "T-pose")
+        /* poseRest declarado no escopo do efeito para uso no carregamento */
         ['LeftArm', 'RightArm', 'LeftForeArm', 'RightForeArm'].forEach((name) => {
           const bone = bones[name];
-          if (bone) restBones.push({ bone, rest: bone.quaternion.clone() });
+          if (bone) poseRest[name] = bone.quaternion.clone();
+        });
+        applyArmPose(0.55, 0);
+
+        ['LeftArm', 'RightArm', 'LeftForeArm', 'RightForeArm'].forEach((name) => {
+          const bone = bones[name];
+          if (bone) armRestBones.push({ bone, rest: bone.quaternion.clone() });
         });
 
         // Rotação suave da cabeça/olhos a partir do pescoço (sem quebrar o rig)
+        /* --------------- FIGURINO: vestido vinho + cabelo castanho -------------- */
+        // Aplicado como tint multiplicativo para preservar as texturas originais
+        // (shapes, recortes e transparências do cabelo e da roupa).
+        model.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          const mats = (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) as THREE.MeshStandardMaterial[];
+          mats.forEach((m) => {
+            if (!m) return;
+            if (obj.name === 'avaturn_hair_0' || obj.name === 'avaturn_hair_1') {
+              m.color.setHex(0x6b4632);   // castanho escuro
+              m.roughness = 0.34;
+              m.metalness = 0.04;
+              m.transparent = false;
+              m.needsUpdate = true;
+            }
+            if (obj.name === 'avaturn_look_0') {
+              m.color.setHex(0x8f1526);   // vinho
+              m.roughness = 0.66;
+              m.metalness = 0.02;
+              m.envMapIntensity = 0.5;
+              m.needsUpdate = true;
+            }
+            if (obj.name === 'avaturn_shoes_0') {
+              m.color.setHex(0x201014);
+              m.roughness = 0.5;
+              m.needsUpdate = true;
+            }
+          });
+        });
+
+        ['LeftArm', 'RightArm', 'LeftForeArm', 'RightForeArm'].forEach((name) => {
+          const bone = bones[name];
+          if (bone) poseRest[name] = bone.quaternion.clone();
+        });
+        applyArmPose(0.55, 0);
+
+        ['LeftArm', 'RightArm', 'LeftForeArm', 'RightForeArm'].forEach((name) => {
+          const bone = bones[name];
+          if (bone) armRestBones.push({ bone, rest: bone.quaternion.clone() });
+        });
+
+        // Rotação suave da cabeça/olhos a partir do pescoço (sem quebrar o rig)
+        /* --------------- FIGURINO: vestido vinho + cabelo castanho -------------- */
+        const outfitLook = new THREE.MeshStandardMaterial({
+          color: 0x6b0d1c,          // vinho
+          roughness: 0.62,          // cetim suave (não parece látex)
+          metalness: 0.04,
+          envMapIntensity: 0.55,
+          side: THREE.DoubleSide,
+        });
+        const outfitTrim = new THREE.MeshStandardMaterial({
+          color: 0x4a0812,
+          roughness: 0.7,
+          metalness: 0.02,
+          side: THREE.DoubleSide,
+        });
+        const hairBrown = new THREE.MeshStandardMaterial({
+          color: 0x3a2118,          // castanho escuro
+          roughness: 0.36,
+          metalness: 0.05,
+          envMapIntensity: 0.8,
+          side: THREE.DoubleSide,
+        });
+
+        model.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          const n = obj.name;
+
+          // Roupas: substitui o look de academia pelo vestido vinho
+          if (n === 'avaturn_look_0') { mesh.material = outfitLook; mesh.visible = true; }
+          if (n === 'avaturn_shoes_0') { mesh.material = outfitTrim; mesh.visible = true; }
+
+          // Cabelo: castanho escuro em vez do louro
+          if (n === 'avaturn_hair_0' || n === 'avaturn_hair_1') { mesh.material = hairBrown; }
+        });
+
         headRest = bones['Head']?.quaternion.clone() ?? null;
         neckRest = bones['Neck']?.quaternion.clone() ?? null;
         spineRest = bones['Spine2']?.quaternion.clone() ?? null;
@@ -522,9 +620,9 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
       const headBone = bones['Head'];
       const headY = headBone ? headBone.getWorldPosition(new THREE.Vector3()).y : box.max.y - 0.18;
 
-      const top = Math.max(box.max.y, headY + 0.26);
-      // Plano médio cinematográfico: rosto em destaque, do topo da cabeça ao quadril
-      const viewHeight = camera.aspect < 0.95 ? 0.95 : 0.85;
+      const top = Math.max(box.max.y, headY + 0.3);
+      // close-up cinematográfico: busto e rosto em destaque (como uma webcam próxima)
+      const viewHeight = camera.aspect < 0.95 ? 0.66 : 0.6;
       const targetY = top - viewHeight / 2;
 
       const vFov = (camera.fov * Math.PI) / 180;
@@ -533,7 +631,7 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
 
       // Distância suficiente para caber altura do enquadramento e largura dos ombros
       const distV = viewHeight / 2 / tanV;
-      const distH = 0.26 / tanH;
+      const distH = 0.3 / tanH;
       const dist = Math.max(distV, distH);
 
       camera.position.set(0, targetY + 0.01, dist);
@@ -640,12 +738,13 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
 
         // Braços: micromovimentos sutis a partir da pose de repouso do avatar
         const gest = speaking ? 1 : 0.35;
-        restBones.forEach(({ bone, rest }) => {
-          const amp = 0.02 + 0.05 * gest;
+        armRestBones.forEach(({ bone, rest }) => {
+          const amp = 0.012 + 0.045 * gest;
           const phase = bone.name.includes('Left') ? 0 : 1.6;
-          const wobble = Math.sin(t * 1.35 + phase) * amp;
+          const wobble = Math.sin(t * 1.25 + phase) * amp;
           tmpQuat.setFromAxisAngle(axisZ, wobble);
-          bone.quaternion.copy(rest).multiply(tmpQuat);
+          const swing = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.sin(t * 0.9 + phase) * amp * 1.2);
+          bone.quaternion.copy(rest).multiply(tmpQuat).multiply(swing);
         });
 
         /* --------------------------- PISCAR / OLHAR -------------------------- */
@@ -663,16 +762,16 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
         setMorph(morphMeshes.face, 'eyeBlinkLeft', blinkVal, 0.55);
         setMorph(morphMeshes.face, 'eyeBlinkRight', blinkVal, 0.55);
         setMorph(morphMeshes.eyes, 'eyesClosed', blinkVal, 0.55);
-
-        // Globo ocular segue a direção do olhar
-        setMorph(morphMeshes.eyeLeft, 'eyeLookOutLeft', Math.max(0, gazeX) * 0.6, 0.12);
-        setMorph(morphMeshes.eyeLeft, 'eyeLookInLeft', Math.max(0, -gazeX) * 0.6, 0.12);
-        setMorph(morphMeshes.eyeRight, 'eyeLookInRight', Math.max(0, gazeX) * 0.6, 0.12);
-        setMorph(morphMeshes.eyeRight, 'eyeLookOutRight', Math.max(0, -gazeX) * 0.6, 0.12);
-        setMorph(morphMeshes.eyeLeft, 'eyeLookUpLeft', Math.max(0, -gazeY) * 0.45, 0.12);
-        setMorph(morphMeshes.eyeRight, 'eyeLookUpRight', Math.max(0, -gazeY) * 0.45, 0.12);
-        setMorph(morphMeshes.eyeLeft, 'eyeLookDownLeft', Math.max(0, gazeY) * 0.45, 0.12);
-        setMorph(morphMeshes.eyeRight, 'eyeLookDownRight', Math.max(0, gazeY) * 0.45, 0.12);
+        // Direção do olhar (mesmo mesh contém os dois globos oculares)
+        const eyeAmt = Math.min(0.7, Math.abs(gazeX)) * 0.75;
+        setMorph(morphMeshes.eyeLeft, 'eyeLookOutLeft', gazeX > 0 ? eyeAmt : 0, 0.12);
+        setMorph(morphMeshes.eyeLeft, 'eyeLookInLeft', gazeX < 0 ? eyeAmt : 0, 0.12);
+        setMorph(morphMeshes.eyeRight, 'eyeLookOutRight', gazeX > 0 ? eyeAmt : 0, 0.12);
+        setMorph(morphMeshes.eyeRight, 'eyeLookInRight', gazeX < 0 ? eyeAmt : 0, 0.12);
+        setMorph(morphMeshes.eyeLeft, 'eyeLookUpLeft', Math.max(0, -gazeY) * 0.35, 0.12);
+        setMorph(morphMeshes.eyeRight, 'eyeLookUpRight', Math.max(0, -gazeY) * 0.35, 0.12);
+        setMorph(morphMeshes.eyeLeft, 'eyeLookDownLeft', Math.max(0, gazeY) * 0.35, 0.12);
+        setMorph(morphMeshes.eyeRight, 'eyeLookDownRight', Math.max(0, gazeY) * 0.35, 0.12);
 
         /* --------------------------- EXPRESSÕES ------------------------------- */
         const browUp = speaking ? 0.16 : mood === 'curious' ? 0.4 : listening ? 0.14 : 0.06;
