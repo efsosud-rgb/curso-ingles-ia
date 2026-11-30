@@ -316,28 +316,38 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
      * Abaixa os braços da T-pose para uma postura natural.
      * amount: 0 = T-pose, 1 = braços totalmente ao lado do corpo.
      */
-    const applyArmPose = (amount: number, t: number) => {
-      const left = bones['LeftArm'];
-      const right = bones['RightArm'];
-      if (left && poseRest['LeftArm']) {
-        const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.08, 0, -1.32 * amount));
-        left.quaternion.copy(poseRest['LeftArm']).multiply(q);
-      }
-      if (right && poseRest['RightArm']) {
-        const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.08, 0, 1.32 * amount));
-        right.quaternion.copy(poseRest['RightArm']).multiply(q);
-      }
-      // Cotovelos levemente dobrados, mãos soltas na altura do quadril
-      const foreL = bones['LeftForeArm'];
-      const foreR = bones['RightForeArm'];
-      if (foreL && poseRest['LeftForeArm']) {
-        const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.22, 0.12, 0.05));
-        foreL.quaternion.copy(poseRest['LeftForeArm']).multiply(q);
-      }
-      if (foreR && poseRest['RightForeArm']) {
-        const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.22, -0.12, -0.05));
-        foreR.quaternion.copy(poseRest['RightForeArm']).multiply(q);
-      }
+    /**
+     * Abaixa os braços a partir da T-pose aplicando a rotação em espaço de mundo
+     * (conjugada pelo quaternion do osso pai), o que garante que os braços
+     * fiquem realmente para baixo, junto ao corpo.
+     */
+    const applyArmPose = (amount: number) => {
+      const worldQ = new THREE.Quaternion();
+      const localL = new THREE.Quaternion();
+      ([['LeftArm', -1], ['RightArm', 1]] as [string, number][]).forEach(([name, sign]) => {
+        const bone = bones[name];
+        const rest = poseRest[name];
+        if (!bone || !rest || !bone.parent) return;
+        bone.parent.getWorldQuaternion(worldQ);
+        const R = new THREE.Quaternion().setFromAxisAngle(
+          new THREE.Vector3(0, 0, 1),
+          sign * 1.28 * amount
+        );
+        // L = parentWorld⁻¹ * R * parentWorld  → rotação R no espaço do mundo
+        localL.copy(worldQ).invert().multiply(R).multiply(worldQ);
+        bone.quaternion.copy(localL).multiply(rest);
+      });
+
+      // Cotovelos levemente dobrados para uma postura relaxada
+      ([['LeftForeArm', 1], ['RightForeArm', -1]] as [string, number][]).forEach(([name, sign]) => {
+        const bone = bones[name];
+        const rest = poseRest[name];
+        if (!bone || !rest) return;
+        const bend = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(-0.16 * amount, 0, sign * 0.1 * amount)
+        );
+        bone.quaternion.copy(rest).multiply(bend);
+      });
     };
     const tmpQuat = new THREE.Quaternion();
     const axisZ = new THREE.Vector3(0, 0, 1);
@@ -458,7 +468,9 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
           const bone = bones[name];
           if (bone) poseRest[name] = bone.quaternion.clone();
         });
-        applyArmPose(1, 0);
+        // matriz de mundo atualizada é necessária para converter a rotação
+        model.updateMatrixWorld(true);
+        applyArmPose(1);
         armBonesToPose.forEach((name) => {
           const bone = bones[name];
           if (bone) armRestBones.push({ bone, rest: bone.quaternion.clone() });
@@ -475,15 +487,12 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
             if (!m) return;
 
             // O cabelo deve manter o recorte alpha dos fios (sem virar casquete)
+            // Cabelo: preserva o material original (fios com alpha correto)
             if (n === 'avaturn_hair_0' || n === 'avaturn_hair_1') {
-              m.color.setHex(0x2f1b12);     // castanho escuro
-              m.roughness = 0.38;
-              m.metalness = 0.02;
-              m.transparent = true;
-              m.alphaTest = 0.35;
-              m.depthWrite = true;
-              m.side = THREE.DoubleSide;
-              m.envMapIntensity = 0.7;
+              m.color.setHex(0xb08066);   // castanho escuro (tint suave)
+              m.roughness = 0.42;
+              m.metalness = 0.0;
+              m.envMapIntensity = 0.6;
               m.needsUpdate = true;
             }
 
@@ -583,9 +592,9 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
       const headBone = bones['Head'];
       const headY = headBone ? headBone.getWorldPosition(new THREE.Vector3()).y : box.max.y - 0.18;
 
-      const top = Math.max(box.max.y, headY + 0.3);
-      // Enquadramento de videochamada: da cabeça até a cintura
-      const viewHeight = camera.aspect < 0.95 ? 0.82 : 0.72;
+      const top = Math.max(box.max.y, headY + 0.3) + 0.06;
+      // Enquadramento de videochamada: cabeça com folga até a cintura
+      const viewHeight = camera.aspect < 0.95 ? 0.95 : 0.82;
       const targetY = top - viewHeight / 2;
 
       const vFov = (camera.fov * Math.PI) / 180;
