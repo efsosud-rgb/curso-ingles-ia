@@ -1,6 +1,11 @@
 import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 
 interface Avatar3DProps {
   isSpeaking: boolean;
@@ -93,45 +98,205 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
 
+    // Ambiente de estúdio (IBL) para reflexos realistas de CGI
+    /* ----------------- AMBIENTE (IBL) DE ESTÚDIO PROCEDURAL --------------- */
+    // Gera reflexos e luz de ambiente realistas sem depender de arquivos HDR
+    const buildStudioEnvironment = () => {
+      const envScene = new THREE.Scene();
+      const roomGeo = new THREE.SphereGeometry(12, 32, 16);
+      const roomMat = new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        vertexShader: /* glsl */ `
+          varying vec3 vPos;
+          void main() {
+            vPos = position;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          varying vec3 vPos;
+          void main() {
+            vec3 d = normalize(vPos);
+            float up = smoothstep(-0.6, 1.0, d.y);
+            vec3 floorCol = vec3(0.16, 0.05, 0.08);
+            vec3 ceilCol = vec3(0.95, 0.88, 0.82);
+            vec3 color = mix(floorCol, ceilCol, up);
+            // softbox grande à direita
+            float box1 = smoothstep(0.55, 0.95, dot(d, normalize(vec3(0.9, 0.35, 0.4))));
+            // softbox de recorte à esquerda atrás
+            float box2 = smoothstep(0.6, 0.98, dot(d, normalize(vec3(-0.8, 0.3, -0.6))));
+            color += vec3(1.0, 0.92, 0.85) * box1 * 6.0;
+            color += vec3(1.0, 0.5, 0.6) * box2 * 3.0;
+            gl_FragColor = vec4(color, 1.0);
+          }
+        `,
+      });
+      envScene.add(new THREE.Mesh(roomGeo, roomMat));
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      pmrem.compileEquirectangularShader();
+      const rt = pmrem.fromScene(envScene, 0.02);
+      pmrem.dispose();
+      roomGeo.dispose();
+      roomMat.dispose();
+      return rt;
+    };
+    const envRT = buildStudioEnvironment();
+    scene.environment = envRT.texture;
+    scene.environmentIntensity = 0.3;
+
     const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 40);
 
-    /* ---------------------------- ILUMINAÇÃO ------------------------------- */
-    scene.add(new THREE.HemisphereLight(0xfff2e4, 0x30121f, 1.0));
+    /* --------------------- PÓS-PROCESSAMENTO CINEMATOGRÁFICO ----------------- */
+    const composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
 
-    const keyLight = new THREE.DirectionalLight(0xfff4e8, 2.0);
-    keyLight.position.set(1.4, 2.6, 2.4);
+    const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.2, 0.6, 0.92);
+    composer.addPass(bloom);
+
+    // Vinheta, grão de filme, aberração cromática e leve realce de cor
+    const cinematicShader = {
+      uniforms: {
+        tDiffuse: { value: null },
+        uTime: { value: 0 },
+        uResolution: { value: new THREE.Vector2(1, 1) },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tDiffuse;
+        uniform float uTime;
+        uniform vec2 uResolution;
+        varying vec2 vUv;
+
+        float rand(vec2 co) {
+          return fract(sin(dot(co.xy, vec2(12.9898, 78.233))) * 43758.5453);
+        }
+
+        void main() {
+          vec2 uv = vUv;
+          vec2 centered = uv - 0.5;
+          float dist = length(centered);
+
+          // Aberração cromática sutil nas bordas (lente cinematográfica)
+          float ca = dist * dist * 0.0022;
+          vec3 color;
+          color.r = texture2D(tDiffuse, uv + centered * ca).r;
+          color.g = texture2D(tDiffuse, uv).g;
+          color.b = texture2D(tDiffuse, uv - centered * ca).b;
+
+          // Vinheta
+          float vignette = smoothstep(0.92, 0.28, dist);
+          color *= mix(0.58, 1.0, vignette);
+
+          // Contraste e saturação cinematográficos (perfil teal/âmbar suave)
+          color = (color - 0.5) * 1.12 + 0.5;
+          float luma = dot(color, vec3(0.299, 0.587, 0.114));
+          color = mix(vec3(luma), color, 1.14);
+          color.rgb += vec3(0.012, 0.002, -0.008);
+
+          // Grão de filme
+          float grain = rand(uv * uResolution + uTime * 60.0) - 0.5;
+          color += grain * 0.035;
+
+          // Leve fade nos pretos (look de cinema)
+          color = color * 0.985 + 0.008;
+
+          gl_FragColor = vec4(color, 1.0);
+        }
+      `,
+    };
+    const cinematicPass = new ShaderPass(cinematicShader);
+    composer.addPass(cinematicPass);
+    composer.addPass(new OutputPass());
+
+    /* ---------------------------- ILUMINAÇÃO ------------------------------- */
+    scene.add(new THREE.HemisphereLight(0xfff2e4, 0x2a0e1a, 0.85));
+
+    // Key light (softbox principal, quente)
+    const keyLight = new THREE.DirectionalLight(0xfff4e6, 2.4);
+    keyLight.position.set(1.6, 2.5, 2.6);
     scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0xffcfa8, 0.9);
-    fillLight.position.set(-2.2, 1.3, 1.8);
+    // Fill light (luz de preenchimento suave, fria)
+    const fillLight = new THREE.DirectionalLight(0xdfe9ff, 0.85);
+    fillLight.position.set(-2.4, 1.4, 1.9);
     scene.add(fillLight);
 
-    const rimLight = new THREE.DirectionalLight(0xff7f9c, 1.9);
-    rimLight.position.set(-1.3, 2.2, -2.2);
+    // Rim lights (contorno cinematográfico)
+    const rimLight = new THREE.DirectionalLight(0xff7091, 2.6);
+    rimLight.position.set(-1.5, 2.3, -2.2);
     scene.add(rimLight);
 
-    const rimLight2 = new THREE.DirectionalLight(0xffc266, 1.1);
-    rimLight2.position.set(1.8, 1.2, -2.0);
+    const rimLight2 = new THREE.DirectionalLight(0xffc266, 1.7);
+    rimLight2.position.set(1.9, 1.3, -2.0);
     scene.add(rimLight2);
 
-    /* --------------------------- BOKEH DE FUNDO ------------------------------ */
-    const bokehColors = [0xffb46b, 0xff8aa0, 0xffd79a, 0xff6f8a];
-    const bokehGroup = new THREE.Group();
-    for (let i = 0; i < 18; i++) {
-      const r = 0.018 + Math.random() * 0.05;
-      const orb = new THREE.Mesh(
-        new THREE.SphereGeometry(r, 10, 10),
-        new THREE.MeshBasicMaterial({
-          color: bokehColors[i % bokehColors.length],
-          transparent: true,
-          opacity: 0.1 + Math.random() * 0.2,
-          depthWrite: false,
-        })
-      );
-      orb.position.set((Math.random() - 0.5) * 3.2, 0.6 + Math.random() * 2.0, -1.6 - Math.random() * 1.6);
-      bokehGroup.add(orb);
-    }
-    scene.add(bokehGroup);
+    // Hair light (destaque no cabelo)
+    const hairLight = new THREE.SpotLight(0xffd9a8, 14, 6, Math.PI * 0.22, 0.55, 1.6);
+    hairLight.position.set(0.3, 2.5, -1.2);
+    hairLight.target.position.set(0, 1.6, 0);
+    scene.add(hairLight);
+    scene.add(hairLight.target);
+
+    /* --------------------------- FUNDO CINEMATOGRÁFICO ----------------------- */
+    // Painel de fundo com gradiente quente + desfoque (profundidade de campo)
+    const backdropGeo = new THREE.PlaneGeometry(9, 5.2);
+    const backdropMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: { value: 0 } },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        varying vec2 vUv;
+
+        float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+
+        void main() {
+          vec2 uv = vUv;
+
+          // Gradiente base (sala com luz âmbar e sombras vinho)
+          vec3 top = vec3(0.11, 0.03, 0.06);
+          vec3 mid = vec3(0.26, 0.08, 0.11);
+          vec3 bottom = vec3(0.05, 0.02, 0.04);
+          vec3 color = mix(bottom, mid, smoothstep(0.0, 0.55, uv.y));
+          color = mix(color, top, smoothstep(0.5, 1.0, uv.y) * 0.85);
+
+          // Bolhas de luz desfocadas (bokeh) atrás da personagem
+          for (int i = 0; i < 12; i++) {
+            float fi = float(i);
+            vec2 pos = vec2(hash(vec2(fi, 1.0)), 0.15 + hash(vec2(fi, 7.0)) * 0.75);
+            float radius = 0.05 + hash(vec2(fi, 3.0)) * 0.09;
+            float d = length((uv - pos) * vec2(1.4, 1.0));
+            float glow = smoothstep(radius, 0.0, d);
+            vec3 tint = mix(vec3(1.0, 0.55, 0.25), vec3(1.0, 0.35, 0.45), hash(vec2(fi, 5.0)));
+            color += tint * glow * 0.16;
+          }
+
+          // Luz suave vinda da esquerda (softbox fora de foco)
+          float soft = smoothstep(0.75, 0.0, length((uv - vec2(0.12, 0.72)) * vec2(0.9, 1.3)));
+          color += vec3(1.0, 0.72, 0.45) * soft * 0.13;
+
+          // Leve respiração da luz
+          color *= 1.0 + 0.015 * sin(uTime * 0.7);
+
+          gl_FragColor = vec4(color, 1.0);
+        }
+      `,
+      depthWrite: false,
+    });
+    const backdrop = new THREE.Mesh(backdropGeo, backdropMat);
+    backdrop.position.set(0, 1.4, -2.6);
+    scene.add(backdrop);
 
     /* ------------------------- ESTADO DO LIP-SYNC ---------------------------- */
     let timeline: VisemeStep[] = [];
@@ -161,6 +326,7 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
     let blinkIdleAt = 2.5;
     let blinkIdlePhase = -1;
 
+    const textureCache: THREE.Texture[] = [];
     const loader = new GLTFLoader();
     loader.load(
       '/avatars/maya.glb',
@@ -196,22 +362,80 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
           if (mesh.isMesh) {
             mesh.frustumCulled = false;
             const mat = mesh.material as THREE.MeshStandardMaterial;
-            if (mat && mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
+            const mats = (Array.isArray(mat) ? mat : [mat]) as THREE.MeshStandardMaterial[];
+            const maxAniso = renderer.capabilities.getMaxAnisotropy();
 
-            // Esconde óculos do avatar base
-            if (obj.name.toLowerCase().includes('glasses')) obj.visible = false;
+            mats.forEach((m) => {
+              if (!m) return;
 
-            // Veste a roupa em vinho (vestido da professora)
-            if (obj.name.includes('Outfit')) {
-              const mats = Array.isArray(mat) ? mat : [mat];
-              mats.forEach((m) => {
-                if (!m || !(m as THREE.MeshStandardMaterial).isMeshStandardMaterial) return;
-                m.color.setHex(0x8c1226);
-                m.roughness = 0.32;
-                m.metalness = 0.22;
-                m.needsUpdate = true;
+              // Texturas de alta definição com filtragem anisotrópica e gamma correto
+              ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap'].forEach((key) => {
+                const tex = (m as unknown as Record<string, THREE.Texture | null>)[key];
+                if (tex && tex.isTexture) {
+                  if (key === 'map' || key === 'emissiveMap') tex.colorSpace = THREE.SRGBColorSpace;
+                  tex.anisotropy = maxAniso;
+                  tex.generateMipmaps = true;
+                  tex.minFilter = THREE.LinearMipmapLinearFilter;
+                  tex.magFilter = THREE.LinearFilter;
+                  tex.needsUpdate = true;
+                  if (!textureCache.includes(tex)) textureCache.push(tex);
+                }
               });
-            }
+
+              // Esconde os óculos do avatar base
+              if (obj.name.toLowerCase().includes('glasses')) obj.visible = false;
+
+              const isSkin = obj.name === 'Wolf3D_Head' || obj.name === 'Wolf3D_Body';
+
+              // Pele: resposta macia (subsuperfície aproximada) + brilho natural
+              if (isSkin) {
+                m.roughness = 0.52;
+                m.metalness = 0.0;
+                m.envMapIntensity = 0.5;
+                m.normalScale?.set(1.25, 1.25);
+                // remove tinta avermelhada residual da textura base
+                m.emissive = new THREE.Color(0xf3dccd);
+                m.emissiveIntensity = 0.22;
+              }
+
+              // Olhos: úmidos, especulares
+              if (obj.name === 'EyeLeft' || obj.name === 'EyeRight') {
+                m.roughness = 0.04;
+                m.metalness = 0.0;
+                m.envMapIntensity = 2.0;
+              }
+
+              // Dentes: esmalte
+              if (obj.name === 'Wolf3D_Teeth') {
+                m.roughness = 0.18;
+                m.envMapIntensity = 1.2;
+              }
+
+              // Cabelo: fios com brilho de cetim
+              if (obj.name === 'Wolf3D_Hair') {
+                m.roughness = 0.3;
+                m.metalness = 0.04;
+                m.envMapIntensity = 0.85;
+                m.normalScale?.set(1.4, 1.4);
+              }
+
+              // Roupa: tecido vinho fosco (sem aspecto de látex)
+              if (obj.name.includes('Outfit') && !obj.name.includes('Footwear')) {
+                m.color.setHex(0x5c0a17);
+                m.roughness = 0.68;
+                m.metalness = 0.0;
+                m.envMapIntensity = 0.35;
+              }
+
+              // Sapatos
+              if (obj.name.includes('Footwear')) {
+                m.roughness = 0.55;
+                m.metalness = 0.05;
+                m.color.setHex(0x1a1013);
+              }
+
+              m.needsUpdate = true;
+            });
           }
         });
 
@@ -226,6 +450,11 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
         neckRest = bones['Neck']?.quaternion.clone() ?? null;
         spineRest = bones['Spine2']?.quaternion.clone() ?? null;
         hipsRest = bones['Hips']?.quaternion.clone() ?? null;
+
+        // Calibra a textura da pele para um tom mais quente e realista
+        textureCache.forEach((tex) => {
+          tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        });
 
         model.updateMatrixWorld(true);
         frameCamera();
@@ -275,6 +504,9 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
       const h = container.clientHeight || 1;
       camera.aspect = w / h;
       renderer.setSize(w, h);
+      composer.setSize(w, h);
+      bloom.resolution.set(w, h);
+      (cinematicPass.uniforms.uResolution.value as THREE.Vector2).set(w, h);
 
       if (!model) {
         camera.position.set(0, 1.35, 3.2);
@@ -291,8 +523,8 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
       const headY = headBone ? headBone.getWorldPosition(new THREE.Vector3()).y : box.max.y - 0.18;
 
       const top = Math.max(box.max.y, headY + 0.26);
-      // Plano de videochamada mostrando boa parte do corpo (do topo da cabeça aos joelhos)
-      const viewHeight = camera.aspect < 0.95 ? 1.55 : 1.42;
+      // Plano médio cinematográfico: rosto em destaque, do topo da cabeça ao quadril
+      const viewHeight = camera.aspect < 0.95 ? 0.95 : 0.85;
       const targetY = top - viewHeight / 2;
 
       const vFov = (camera.fov * Math.PI) / 180;
@@ -490,14 +722,15 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
         }
       }
 
-      // Câmera levemente "viva" (como uma webcam de verdade)
+      // Câmera com respiração sutil, como uma webcam real
       camera.position.x = Math.sin(t * 0.23) * 0.006;
       camera.position.y = camBaseY + Math.sin(t * 0.31) * 0.004;
       camera.position.z = camBaseDist + Math.sin(t * 0.19) * 0.012;
       camera.lookAt(camera.position.x * 0.5, camBaseY, 0);
 
-      bokehGroup.rotation.y = Math.sin(t * 0.12) * 0.05;
-      renderer.render(scene, camera);
+      backdropMat.uniforms.uTime.value = t;
+      cinematicPass.uniforms.uTime.value = t;
+      composer.render();
     };
 
     animate();
@@ -529,6 +762,10 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
           mat.dispose();
         }
       });
+      composer.dispose();
+      envRT.dispose();
+      backdropGeo.dispose();
+      backdropMat.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
