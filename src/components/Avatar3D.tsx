@@ -774,13 +774,13 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
         setMorph(morphMeshes.eyeRight, 'eyeLookDownRight', Math.max(0, gazeY) * 0.35, 0.12);
 
         /* --------------------------- EXPRESSÕES ------------------------------- */
-        const browUp = speaking ? 0.16 : mood === 'curious' ? 0.4 : listening ? 0.14 : 0.06;
-        const browWobble = Math.sin(t * 0.9) * 0.05;
+        const browUp = speaking ? 0.22 : mood === 'curious' ? 0.5 : listening ? 0.2 : 0.08;
+        const browWobble = Math.sin(t * 0.8) * 0.06;
         setMorph(morphMeshes.face, 'browInnerUp', browUp + browWobble, 0.05);
-        setMorph(morphMeshes.face, 'browOuterUpLeft', browUp * 0.8, 0.05);
-        setMorph(morphMeshes.face, 'browOuterUpRight', browUp * 0.8, 0.05);
+        setMorph(morphMeshes.face, 'browOuterUpLeft', browUp * 0.85, 0.05);
+        setMorph(morphMeshes.face, 'browOuterUpRight', browUp * 0.85, 0.05);
 
-        const smile = speaking ? 0.16 : 0.32 + Math.sin(t * 0.6) * 0.05;
+        const smile = speaking ? 0.3 : 0.55 + Math.sin(t * 0.6) * 0.08;
         setMorph(morphMeshes.face, 'mouthSmileLeft', smile, 0.06);
         setMorph(morphMeshes.face, 'mouthSmileRight', smile, 0.06);
 
@@ -796,6 +796,11 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
             blinkIdleAt = t + 3 + Math.random() * 4;
           }
         }
+
+        // Olhos mais abertos em momentos de escuta/curiosidade (quebra o olhar "robótico")
+        const wide = listening ? 0.14 + Math.sin(t * 0.7) * 0.06 : 0;
+        setMorph(morphMeshes.face, 'eyeWideLeft', wide, 0.05);
+        setMorph(morphMeshes.face, 'eyeWideRight', wide, 0.05);
 
         /* ------------------------------ LIP-SYNC ------------------------------ */
         if (speaking) {
