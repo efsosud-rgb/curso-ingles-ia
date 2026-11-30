@@ -291,7 +291,12 @@ export function App() {
 
         {/* METADE SUPERIOR: Professor Virtual 3D */}
         <div className="relative h-1/2 w-full border-b border-white/10">
-          <Avatar3D isSpeaking={isSpeaking} isListening={isListening} emotion={emotion} />
+          <Avatar3D
+            isSpeaking={isSpeaking}
+            isListening={isListening}
+            speechText={tutorTextEn}
+            emotion={emotion}
+          />
 
           {/* Badge do Tutor */}
           <div className="absolute top-14 left-4 flex items-center gap-1.5 bg-black/40 backdrop-blur-md px-2.5 py-1 rounded-full border border-white/10">

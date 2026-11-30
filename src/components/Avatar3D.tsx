@@ -1,567 +1,502 @@
 import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
 interface Avatar3DProps {
   isSpeaking: boolean;
   isListening?: boolean;
+  /** Texto em inglês que está sendo falado — usado para o lip-sync por fonemas */
+  speechText?: string;
   emotion?: 'happy' | 'curious' | 'encouraging';
 }
 
-/**
- * Professora virtual 3D animada em tempo real com Three.js (WebGL).
- * Esqueleto hierárquico: quadril → tronco → tórax → pescoço → cabeça,
- * com braços, pernas, cabelo e rosto articulados.
- * Animações: respiração, transferência de peso, balanço de quadril,
- * olhar, piscar, sobrancelhas, aceno ao ouvir, gestos de mão e lip-sync.
- */
+/* -------------------------------------------------------------------------- */
+/*  Lip-sync: converte texto em uma sequência de visemes (bocas) com duração   */
+/* -------------------------------------------------------------------------- */
+const VISEMES = ['viseme_aa', 'viseme_E', 'viseme_I', 'viseme_O', 'viseme_U', 'viseme_PP', 'viseme_FF', 'viseme_DD', 'viseme_kk', 'viseme_SS', 'viseme_nn', 'viseme_RR', 'viseme_TH', 'viseme_CH'] as const;
+
+const phonemeToViseme = (ch: string, next: string): string => {
+  if ('a'.includes(ch)) return 'viseme_aa';
+  if ('e'.includes(ch)) return 'viseme_E';
+  if ('i'.includes(ch) || ch === 'y') return 'viseme_I';
+  if ('o'.includes(ch)) return 'viseme_O';
+  if ('u'.includes(ch)) return 'viseme_U';
+  if (ch === 'b' || ch === 'p') return 'viseme_PP';
+  if (ch === 'f' || ch === 'v') return 'viseme_FF';
+  if (ch === 'd' || ch === 't' || next === 'h') return 'viseme_DD';
+  if (ch === 'k' || ch === 'g' || ch === 'c' || ch === 'q' || ch === 'x') return 'viseme_kk';
+  if (ch === 's' || ch === 'z' || ch === 'j') return 'viseme_SS';
+  if (ch === 'n' || ch === 'm' || ch === 'l') return 'viseme_nn';
+  if (ch === 'r' || ch === 'w') return 'viseme_RR';
+  if (ch === 'h') return 'viseme_aa';
+  return 'viseme_aa';
+};
+
+interface VisemeStep {
+  viseme: string;
+  duration: number;
+}
+
+const buildVisemeTimeline = (text: string): VisemeStep[] => {
+  const steps: VisemeStep[] = [];
+  const words = text.toLowerCase().replace(/[^a-z\s']/g, ' ').split(/\s+/).filter(Boolean);
+  words.forEach((word) => {
+    for (let i = 0; i < word.length; i++) {
+      const ch = word[i];
+      if (ch === "'") continue;
+      const duration = 0.055 + (['a', 'o', 'e'].includes(ch) ? 0.03 : 0) + Math.random() * 0.03;
+      steps.push({ viseme: phonemeToViseme(ch, word[i + 1] ?? ''), duration });
+    }
+    // pausa curta entre palavras
+    steps.push({ viseme: 'viseme_sil', duration: 0.03 + Math.random() * 0.04 });
+  });
+  return steps;
+};
+
+/* -------------------------------------------------------------------------- */
+/*  Componente                                                                */
+/* -------------------------------------------------------------------------- */
 export const Avatar3D: React.FC<Avatar3DProps> = ({
   isSpeaking,
   isListening = false,
+  speechText = '',
   emotion = 'happy',
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const isSpeakingRef = useRef(isSpeaking);
   const isListeningRef = useRef(isListening);
   const emotionRef = useRef(emotion);
+  const speechTextRef = useRef(speechText);
+  const startLipSyncRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     isSpeakingRef.current = isSpeaking;
-  }, [isSpeaking]);
-  useEffect(() => {
     isListeningRef.current = isListening;
-  }, [isListening]);
-  useEffect(() => {
     emotionRef.current = emotion;
-  }, [emotion]);
+    speechTextRef.current = speechText;
+    if (isSpeaking) startLipSyncRef.current?.();
+  }, [isSpeaking, isListening, emotion, speechText]);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
+    let disposed = false;
+
     /* ------------------------------- CENA ---------------------------------- */
     const scene = new THREE.Scene();
-    // Altura do quadril calculada para que a sola dos pés fique em y = 0
-    const HIP_HEIGHT = 1.135;
-    const FOV = 30;
-    const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 80);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.18;
+    renderer.toneMappingExposure = 1.15;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
 
-    /* ---------------------------- ILUMINAÇÃO ------------------------------- */
-    scene.add(new THREE.AmbientLight(0xffe9dc, 0.7));
+    const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 40);
 
-    const keyLight = new THREE.DirectionalLight(0xfff3e6, 2.2);
-    keyLight.position.set(1.8, 3.4, 3.2);
+    /* ---------------------------- ILUMINAÇÃO ------------------------------- */
+    scene.add(new THREE.HemisphereLight(0xfff2e4, 0x30121f, 1.0));
+
+    const keyLight = new THREE.DirectionalLight(0xfff4e8, 2.0);
+    keyLight.position.set(1.4, 2.6, 2.4);
     scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0xffd6ab, 0.8);
-    fillLight.position.set(-2.6, 1.7, 2.2);
+    const fillLight = new THREE.DirectionalLight(0xffcfa8, 0.9);
+    fillLight.position.set(-2.2, 1.3, 1.8);
     scene.add(fillLight);
 
-    const rimLight = new THREE.DirectionalLight(0xff86a0, 1.4);
-    rimLight.position.set(-1.4, 2.6, -2.8);
+    const rimLight = new THREE.DirectionalLight(0xff7f9c, 1.9);
+    rimLight.position.set(-1.3, 2.2, -2.2);
     scene.add(rimLight);
 
-    const rimLight2 = new THREE.DirectionalLight(0xffc266, 0.9);
-    rimLight2.position.set(2.2, 1.5, -2.6);
+    const rimLight2 = new THREE.DirectionalLight(0xffc266, 1.1);
+    rimLight2.position.set(1.8, 1.2, -2.0);
     scene.add(rimLight2);
-
-    /* ----------------------------- MATERIAIS ------------------------------- */
-    const skin = new THREE.MeshStandardMaterial({ color: 0xd9a179, roughness: 0.58, metalness: 0.0 });
-    const skinDark = new THREE.MeshStandardMaterial({ color: 0xcf9469, roughness: 0.62, metalness: 0.0 });
-    const hair = new THREE.MeshStandardMaterial({ color: 0x241610, roughness: 0.36, metalness: 0.18 });
-    const hairLight = new THREE.MeshStandardMaterial({ color: 0x36211a, roughness: 0.3, metalness: 0.22 });
-    const dress = new THREE.MeshStandardMaterial({
-      color: 0x7b0f23,
-      roughness: 0.24,
-      metalness: 0.38,
-      side: THREE.DoubleSide,
-    });
-    const dressDark = new THREE.MeshStandardMaterial({ color: 0x580a19, roughness: 0.32, metalness: 0.3 });
-    const gold = new THREE.MeshStandardMaterial({ color: 0xd8b45f, roughness: 0.18, metalness: 0.95 });
-    const lips = new THREE.MeshStandardMaterial({ color: 0xa63a4c, roughness: 0.3 });
-    const scleraMat = new THREE.MeshStandardMaterial({ color: 0xfbf7f1, roughness: 0.12 });
-    const irisMat = new THREE.MeshStandardMaterial({ color: 0x4d2c17, roughness: 0.18 });
-    const pupilMat = new THREE.MeshBasicMaterial({ color: 0x0a0705 });
-    const lashMat = new THREE.MeshStandardMaterial({ color: 0x140d0a, roughness: 0.5 });
-    const mouthInnerMat = new THREE.MeshBasicMaterial({ color: 0x3a0910 });
-
-    /* ---------------------------- PERSONAGEM ------------------------------- */
-    const character = new THREE.Group();
-    scene.add(character);
-
-    const hips = new THREE.Group();
-    hips.position.y = HIP_HEIGHT;
-    character.add(hips);
-
-    // Quadril + saia curta
-    const hipMesh = new THREE.Mesh(new THREE.SphereGeometry(0.19, 28, 22), dressDark);
-    hipMesh.scale.set(1.14, 0.7, 0.94);
-    hips.add(hipMesh);
-
-    const skirt = new THREE.Mesh(new THREE.CylinderGeometry(0.178, 0.3, 0.5, 32, 1, true), dress);
-    skirt.position.y = -0.16;
-    hips.add(skirt);
-
-    /* -------------------------------- PERNAS -------------------------------- */
-    const buildLeg = (side: 1 | -1) => {
-      const thighPivot = new THREE.Group();
-      thighPivot.position.set(side * 0.108, -0.05, 0);
-      hips.add(thighPivot);
-
-      const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.088, 0.42, 6, 14), skin);
-      thigh.position.y = -0.29;
-      thighPivot.add(thigh);
-
-      const calfPivot = new THREE.Group();
-      calfPivot.position.y = -0.6;
-      thighPivot.add(calfPivot);
-
-      const calf = new THREE.Mesh(new THREE.CapsuleGeometry(0.064, 0.38, 6, 14), skin);
-      calf.position.y = -0.25;
-      calfPivot.add(calf);
-
-      const foot = new THREE.Mesh(new THREE.BoxGeometry(0.098, 0.055, 0.23), gold);
-      foot.position.set(0, -0.47, 0.055);
-      calfPivot.add(foot);
-
-      return { thighPivot, calfPivot };
-    };
-    const legL = buildLeg(-1);
-    const legR = buildLeg(1);
-
-    /* --------------------------------- TÓRAX --------------------------------- */
-    const torso = new THREE.Group();
-    torso.position.y = 0.05;
-    hips.add(torso);
-
-    const waist = new THREE.Mesh(new THREE.CylinderGeometry(0.162, 0.15, 0.28, 32), dress);
-    waist.position.y = 0.14;
-    torso.add(waist);
-
-    const chest = new THREE.Group();
-    chest.position.y = 0.3;
-    torso.add(chest);
-
-    const rib = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.158, 0.3, 32), dress);
-    rib.position.y = 0.1;
-    chest.add(rib);
-
-    // Colo exposto pelo decote
-    const decolletage = new THREE.Mesh(new THREE.SphereGeometry(0.176, 28, 22), skin);
-    decolletage.scale.set(1.02, 0.62, 0.88);
-    decolletage.position.set(0, 0.235, 0.028);
-    chest.add(decolletage);
-
-    // Busto
-    const bustGeo = new THREE.SphereGeometry(0.126, 28, 22);
-    bustGeo.scale(1.0, 0.95, 1.1);
-    const bustL = new THREE.Mesh(bustGeo, dress);
-    bustL.position.set(-0.108, 0.175, 0.086);
-    chest.add(bustL);
-    const bustR = new THREE.Mesh(bustGeo, dress);
-    bustR.position.set(0.108, 0.175, 0.086);
-    chest.add(bustR);
-
-    // Alças do vestido
-    const strapGeo = new THREE.TorusGeometry(0.088, 0.011, 6, 18, Math.PI * 0.8);
-    const strapL = new THREE.Mesh(strapGeo, dressDark);
-    strapL.position.set(-0.1, 0.3, 0.02);
-    strapL.rotation.set(0.4, 0, 0.3);
-    chest.add(strapL);
-    const strapR = new THREE.Mesh(strapGeo, dressDark);
-    strapR.position.set(0.1, 0.3, 0.02);
-    strapR.rotation.set(0.4, 0, -0.3);
-    chest.add(strapR);
-
-    /* --------------------------------- BRAÇOS -------------------------------- */
-    const buildArm = (side: 1 | -1) => {
-      const shoulder = new THREE.Group();
-      shoulder.position.set(side * 0.2, 0.25, 0);
-      shoulder.rotation.z = side * 0.1;
-      chest.add(shoulder);
-
-      const upperArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.056, 0.3, 6, 14), skin);
-      upperArm.position.y = -0.2;
-      shoulder.add(upperArm);
-
-      const elbow = new THREE.Group();
-      elbow.position.y = -0.4;
-      shoulder.add(elbow);
-
-      const forearm = new THREE.Mesh(new THREE.CapsuleGeometry(0.047, 0.27, 6, 14), skin);
-      forearm.position.y = -0.18;
-      elbow.add(forearm);
-
-      const hand = new THREE.Group();
-      hand.position.y = -0.36;
-      elbow.add(hand);
-
-      const palm = new THREE.Mesh(new THREE.SphereGeometry(0.058, 16, 14), skinDark);
-      palm.scale.set(0.86, 1.18, 0.56);
-      hand.add(palm);
-
-      return { shoulder, elbow, hand };
-    };
-    const armL = buildArm(-1);
-    const armR = buildArm(1);
-
-    const bracelet = new THREE.Mesh(new THREE.TorusGeometry(0.052, 0.012, 8, 20), gold);
-    bracelet.rotation.x = Math.PI / 2;
-    bracelet.position.y = -0.32;
-    armL.elbow.add(bracelet);
-
-    /* ---------------------------- PESCOÇO / CABEÇA --------------------------- */
-    const neckPivot = new THREE.Group();
-    neckPivot.position.set(0, 0.31, 0);
-    chest.add(neckPivot);
-
-    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.08, 0.17, 20), skin);
-    neck.position.y = 0.05;
-    neckPivot.add(neck);
-
-    const headPivot = new THREE.Group();
-    headPivot.position.set(0, 0.15, 0.004);
-    neckPivot.add(headPivot);
-
-    const head = new THREE.Group();
-    head.position.y = 0.118;
-    head.scale.setScalar(0.62);
-    headPivot.add(head);
-
-    // Crânio (elipsoide) — base para posicionar os traços faciais na superfície
-    const HR = { x: 0.94 * 0.3, y: 1.05 * 0.3, z: 0.96 * 0.3 };
-    const surfaceZ = (x: number, y: number) => {
-      const v = 1 - (x / HR.x) ** 2 - (y / HR.y) ** 2;
-      return HR.z * Math.sqrt(Math.max(0.02, v));
-    };
-
-    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.3, 40, 32), skin);
-    skull.scale.set(0.94, 1.05, 0.96);
-    head.add(skull);
-
-    const jaw = new THREE.Mesh(new THREE.SphereGeometry(0.21, 28, 24), skin);
-    jaw.scale.set(1.0, 0.8, 0.94);
-    jaw.position.set(0, -0.11, 0.028);
-    head.add(jaw);
-
-    /* -------------------------------- OLHOS ---------------------------------- */
-    const buildEye = (x: number) => {
-      const eyeGroup = new THREE.Group();
-      eyeGroup.position.set(x, 0.025, surfaceZ(x, 0.025) - 0.015);
-      head.add(eyeGroup);
-
-      const ball = new THREE.Group();
-      eyeGroup.add(ball);
-
-      const sclera = new THREE.Mesh(new THREE.SphereGeometry(0.052, 24, 20), scleraMat);
-      sclera.scale.set(1.18, 0.88, 0.44);
-      ball.add(sclera);
-
-      const iris = new THREE.Mesh(new THREE.SphereGeometry(0.03, 20, 18), irisMat);
-      iris.scale.set(1, 1, 0.32);
-      iris.position.z = 0.019;
-      ball.add(iris);
-
-      const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.015, 16, 14), pupilMat);
-      pupil.scale.set(1, 1, 0.32);
-      pupil.position.z = 0.027;
-      ball.add(pupil);
-
-      const shine = new THREE.Mesh(new THREE.SphereGeometry(0.0072, 10, 10), new THREE.MeshBasicMaterial({ color: 0xffffff }));
-      shine.position.set(0.01, 0.011, 0.032);
-      ball.add(shine);
-
-      const lash = new THREE.Mesh(new THREE.TorusGeometry(0.052, 0.0072, 6, 18, Math.PI * 0.95), lashMat);
-      lash.position.set(0, 0.006, 0.018);
-      lash.rotation.z = 0.05;
-      eyeGroup.add(lash);
-
-      return { eyeGroup, ball, iris };
-    };
-    const eyeL = buildEye(-0.107);
-    const eyeR = buildEye(0.107);
-
-    // Sobrancelhas
-    const browGeo = new THREE.BoxGeometry(0.084, 0.012, 0.016);
-    const browY = 0.113;
-    const browL = new THREE.Mesh(browGeo, hair);
-    browL.position.set(-0.107, browY, surfaceZ(-0.107, browY) + 0.004);
-    browL.rotation.z = 0.1;
-    head.add(browL);
-    const browR = new THREE.Mesh(browGeo, hair);
-    browR.position.set(0.107, browY, surfaceZ(0.107, browY) + 0.004);
-    browR.rotation.z = -0.1;
-    head.add(browR);
-
-    // Nariz
-    const noseY = -0.032;
-    const nose = new THREE.Mesh(new THREE.ConeGeometry(0.026, 0.075, 14), skinDark);
-    nose.position.set(0, noseY, surfaceZ(0, noseY) + 0.008);
-    nose.rotation.x = Math.PI * 0.47;
-    head.add(nose);
-
-    /* --------------------------------- BOCA ---------------------------------- */
-    const mouthY = -0.13;
-    const mouthGroup = new THREE.Group();
-    mouthGroup.position.set(0, mouthY, surfaceZ(0, mouthY) - 0.004);
-    head.add(mouthGroup);
-
-    const cavity = new THREE.Mesh(new THREE.SphereGeometry(0.048, 20, 16), mouthInnerMat);
-    cavity.scale.set(1.2, 0.16, 0.34);
-    mouthGroup.add(cavity);
-
-    const upperLip = new THREE.Mesh(new THREE.TorusGeometry(0.049, 0.0125, 8, 22, Math.PI), lips);
-    upperLip.position.y = 0.004;
-    mouthGroup.add(upperLip);
-
-    const lowerLip = new THREE.Mesh(new THREE.TorusGeometry(0.049, 0.0135, 8, 22, Math.PI), lips);
-    lowerLip.rotation.z = Math.PI;
-    lowerLip.position.y = -0.014;
-    mouthGroup.add(lowerLip);
-
-    /* -------------------------------- CABELO --------------------------------- */
-    const hairGroup = new THREE.Group();
-    head.add(hairGroup);
-
-    const cap = new THREE.Mesh(
-      new THREE.SphereGeometry(0.312, 36, 28, 0, Math.PI * 2, 0, Math.PI * 0.6),
-      hair
-    );
-    cap.scale.set(0.99, 1.06, 1.02);
-    cap.position.set(0, 0.01, -0.01);
-    hairGroup.add(cap);
-
-    const topVolume = new THREE.Mesh(new THREE.SphereGeometry(0.24, 28, 22), hairLight);
-    topVolume.position.set(0, 0.15, -0.055);
-    topVolume.scale.set(0.92, 0.62, 0.94);
-    hairGroup.add(topVolume);
-
-    const backHair = new THREE.Mesh(new THREE.CapsuleGeometry(0.185, 0.78, 8, 22), hair);
-    backHair.scale.set(1.15, 1, 0.72);
-    backHair.position.set(0, -0.45, -0.15);
-    hairGroup.add(backHair);
-
-    const strandGeo = new THREE.CapsuleGeometry(0.05, 0.66, 6, 14);
-    const strandL = new THREE.Mesh(strandGeo, hair);
-    strandL.position.set(-0.25, -0.2, 0.05);
-    strandL.rotation.z = 0.05;
-    hairGroup.add(strandL);
-    const strandR = new THREE.Mesh(strandGeo, hair);
-    strandR.position.set(0.25, -0.2, 0.05);
-    strandR.rotation.z = -0.05;
-    hairGroup.add(strandR);
-
-    const fringe = new THREE.Mesh(new THREE.SphereGeometry(0.2, 24, 18), hair);
-    fringe.scale.set(1.06, 0.4, 0.72);
-    fringe.position.set(0.05, 0.19, 0.16);
-    fringe.rotation.z = -0.26;
-    hairGroup.add(fringe);
-
-    // Brincos dourados
-    const earringGeo = new THREE.TorusGeometry(0.026, 0.006, 6, 16);
-    const earringL = new THREE.Mesh(earringGeo, gold);
-    earringL.position.set(-0.262, -0.05, 0.028);
-    earringL.rotation.y = Math.PI / 2;
-    head.add(earringL);
-    const earringR = new THREE.Mesh(earringGeo, gold);
-    earringR.position.set(0.262, -0.05, 0.028);
-    earringR.rotation.y = Math.PI / 2;
-    head.add(earringR);
-
-    // Colar
-    const necklace = new THREE.Mesh(new THREE.TorusGeometry(0.075, 0.006, 6, 24), gold);
-    necklace.rotation.x = Math.PI / 2.35;
-    necklace.position.set(0, 0.235, 0.09);
-    chest.add(necklace);
 
     /* --------------------------- BOKEH DE FUNDO ------------------------------ */
     const bokehColors = [0xffb46b, 0xff8aa0, 0xffd79a, 0xff6f8a];
-    for (let i = 0; i < 16; i++) {
-      const r = 0.03 + Math.random() * 0.055;
+    const bokehGroup = new THREE.Group();
+    for (let i = 0; i < 18; i++) {
+      const r = 0.018 + Math.random() * 0.05;
       const orb = new THREE.Mesh(
         new THREE.SphereGeometry(r, 10, 10),
         new THREE.MeshBasicMaterial({
           color: bokehColors[i % bokehColors.length],
           transparent: true,
-          opacity: 0.1 + Math.random() * 0.16,
+          opacity: 0.1 + Math.random() * 0.2,
+          depthWrite: false,
         })
       );
-      orb.position.set((Math.random() - 0.5) * 3.6, 1.35 + (Math.random() - 0.2) * 1.9, -1.7 - Math.random() * 1.5);
-      scene.add(orb);
+      orb.position.set((Math.random() - 0.5) * 3.2, 0.6 + Math.random() * 2.0, -1.6 - Math.random() * 1.6);
+      bokehGroup.add(orb);
     }
+    scene.add(bokehGroup);
 
-    /* ------------------------- ENQUADRAMENTO AUTOMÁTICO ---------------------- */
+    /* ------------------------- ESTADO DO LIP-SYNC ---------------------------- */
+    let timeline: VisemeStep[] = [];
+    let timelineIndex = 0;
+    let timelineTime = 0;
+
+    /* -------------------------- CARREGAMENTO GLB ---------------------------- */
+    type MorphMap = Record<string, THREE.Mesh[]>;
+    const morphMeshes: MorphMap = {};
+    const bones: Record<string, THREE.Bone> = {};
+
+    const restBones: { bone: THREE.Bone; rest: THREE.Quaternion }[] = [];
+    const tmpQuat = new THREE.Quaternion();
+    const axisZ = new THREE.Vector3(0, 0, 1);
+    let headRest: THREE.Quaternion | null = null;
+    let neckRest: THREE.Quaternion | null = null;
+    let spineRest: THREE.Quaternion | null = null;
+    let hipsRest: THREE.Quaternion | null = null;
+    const tmpQuat2 = new THREE.Quaternion();
+    const headEuler = new THREE.Euler();
+    const neckEuler = new THREE.Euler();
+    const spineEuler = new THREE.Euler();
+    const hipsEuler = new THREE.Euler();
+    let model: THREE.Group | null = null;
+    let blinkAt = 1.5 + Math.random() * 2;
+    let blinkPhase = -1;
+    let blinkIdleAt = 2.5;
+    let blinkIdlePhase = -1;
+
+    const loader = new GLTFLoader();
+    loader.load(
+      '/avatars/maya.glb',
+      (gltf) => {
+        if (disposed) return;
+        model = gltf.scene;
+        scene.add(model);
+
+        model.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if ((obj as THREE.Bone).isBone) {
+            bones[obj.name] = obj as THREE.Bone;
+          }
+          if (mesh.isMesh && mesh.morphTargetDictionary) {
+            const dict = mesh.morphTargetDictionary;
+            if (obj.name === 'EyeLeft') { morphMeshes.eyeLeft = [mesh]; return; }
+            if (obj.name === 'EyeRight') { morphMeshes.eyeRight = [mesh]; return; }
+            if (obj.name === 'Wolf3D_Teeth' || dict.jawOpen !== undefined) {
+              if (obj.name === 'Wolf3D_Teeth') {
+                morphMeshes.teeth = [mesh];
+                return;
+              }
+            }
+            if (dict.eyeBlinkLeft !== undefined || dict.viseme_aa !== undefined) {
+              morphMeshes.face = morphMeshes.face ?? [];
+              morphMeshes.face.push(mesh);
+            } else if (dict.eyesClosed !== undefined) {
+              morphMeshes.eyes = morphMeshes.eyes ?? [];
+              morphMeshes.eyes.push(mesh);
+            }
+            return;
+          }
+          if (mesh.isMesh) {
+            mesh.frustumCulled = false;
+            const mat = mesh.material as THREE.MeshStandardMaterial;
+            if (mat && mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
+
+            // Esconde óculos do avatar base
+            if (obj.name.toLowerCase().includes('glasses')) obj.visible = false;
+
+            // Veste a roupa em vinho (vestido da professora)
+            if (obj.name.includes('Outfit')) {
+              const mats = Array.isArray(mat) ? mat : [mat];
+              mats.forEach((m) => {
+                if (!m || !(m as THREE.MeshStandardMaterial).isMeshStandardMaterial) return;
+                m.color.setHex(0x8c1226);
+                m.roughness = 0.32;
+                m.metalness = 0.22;
+                m.needsUpdate = true;
+              });
+            }
+          }
+        });
+
+        // Guarda a pose de repouso dos braços para animar sem deformar
+        ['LeftArm', 'RightArm', 'LeftForeArm', 'RightForeArm'].forEach((name) => {
+          const bone = bones[name];
+          if (bone) restBones.push({ bone, rest: bone.quaternion.clone() });
+        });
+
+        // Rotação suave da cabeça/olhos a partir do pescoço (sem quebrar o rig)
+        headRest = bones['Head']?.quaternion.clone() ?? null;
+        neckRest = bones['Neck']?.quaternion.clone() ?? null;
+        spineRest = bones['Spine2']?.quaternion.clone() ?? null;
+        hipsRest = bones['Hips']?.quaternion.clone() ?? null;
+
+        model.updateMatrixWorld(true);
+        frameCamera();
+      },
+      undefined,
+      (err) => {
+        console.error('Falha ao carregar avatar 3D', err);
+      }
+    );
+
+    /* --------------------- MORPH TARGETS (ROSTO / OLHOS) --------------------- */
+    const setMorph = (meshes: THREE.Mesh[] | undefined, key: string, value: number, speed = 0.2) => {
+      if (!meshes) return;
+      meshes.forEach((mesh) => {
+        const dict = mesh.morphTargetDictionary;
+        const inf = mesh.morphTargetInfluences;
+        if (!dict || !inf) return;
+        const idx = dict[key];
+        if (idx !== undefined) inf[idx] = lerp(inf[idx], value, speed);
+      });
+    };
+
+    const applyViseme = (name: string, weight: number) => {
+      VISEMES.forEach((v) => {
+        setMorph(morphMeshes.face, v, v === name ? weight : 0, 0.5);
+      });
+      // Mandíbula acompanha a abertura da boca
+      setMorph(morphMeshes.teeth, 'jawOpen', weight * 0.55, 0.5);
+      setMorph(morphMeshes.face, 'jawOpen', weight * 0.45, 0.5);
+    };
+
+    const silenceAll = () => {
+      VISEMES.forEach((v) => setMorph(morphMeshes.face, v, 0, 0.25));
+      setMorph(morphMeshes.teeth, 'jawOpen', 0, 0.25);
+      setMorph(morphMeshes.face, 'jawOpen', 0, 0.25);
+    };
+
+    startLipSyncRef.current = () => {
+      timeline = buildVisemeTimeline(speechTextRef.current || 'Hello, nice to meet you!');
+      timelineIndex = 0;
+      timelineTime = 0;
+    };
+
+    /* -------------------------- ENQUADRAMENTO -------------------------------- */
     const frameCamera = () => {
       const w = container.clientWidth || 1;
       const h = container.clientHeight || 1;
       camera.aspect = w / h;
-
-      const box = new THREE.Box3().setFromObject(character);
-      const size = box.getSize(new THREE.Vector3());
-      const center = box.getCenter(new THREE.Vector3());
-
-      const vFov = (FOV * Math.PI) / 180;
-      const margin = 1.03;
-      const distV = (size.y * margin) / 2 / Math.tan(vFov / 2);
-      const distH = (size.x * margin) / 2 / (Math.tan(vFov / 2) * camera.aspect);
-      const dist = Math.max(distV, distH) + size.z / 2;
-
-      camera.position.set(0, center.y + size.y * 0.02, dist);
-      camera.lookAt(0, center.y + size.y * 0.02, 0);
-      camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+
+      if (!model) {
+        camera.position.set(0, 1.35, 3.2);
+        camera.lookAt(0, 1.35, 0);
+        camera.updateProjectionMatrix();
+        return;
+      }
+
+      // Enquadramento de videochamada: do topo da cabeça até a cintura,
+      // calculado a partir da posição real do osso da cabeça do avatar
+      model.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(model);
+      const headBone = bones['Head'];
+      const headY = headBone ? headBone.getWorldPosition(new THREE.Vector3()).y : box.max.y - 0.18;
+
+      const top = Math.max(box.max.y, headY + 0.26);
+      // Plano de videochamada mostrando boa parte do corpo (do topo da cabeça aos joelhos)
+      const viewHeight = camera.aspect < 0.95 ? 1.55 : 1.42;
+      const targetY = top - viewHeight / 2;
+
+      const vFov = (camera.fov * Math.PI) / 180;
+      const tanV = Math.tan(vFov / 2);
+      const tanH = tanV * camera.aspect;
+
+      // Distância suficiente para caber altura do enquadramento e largura dos ombros
+      const distV = viewHeight / 2 / tanV;
+      const distH = 0.26 / tanH;
+      const dist = Math.max(distV, distH);
+
+      camera.position.set(0, targetY + 0.01, dist);
+      camera.lookAt(0, targetY + 0.01, 0);
+      camBaseY = targetY + 0.01;
+      camBaseDist = dist;
+      camera.updateProjectionMatrix();
     };
     frameCamera();
 
-    /* -------------------------------- ANIMAÇÃO ------------------------------- */
+    /* ------------------------------- ANIMAÇÃO -------------------------------- */
     const clock = new THREE.Clock();
     const lerp = (a: number, b: number, k: number) => a + (b - a) * k;
 
-    const st = {
-      blinkAt: 1.6 + Math.random() * 2.2,
-      blinkPhase: -1,
-      gaze: new THREE.Vector2(0, 0),
-      gazeTarget: new THREE.Vector2(0, 0),
-      nextGaze: 1,
-      mouth: 0,
-      brow: 0,
-      browTarget: 0,
-      nextBrow: 2.4,
-      nodPhase: -1,
-      nextNod: 2.6,
-      gesture: 0,
-    };
-
     let frameId = 0;
+    let camBaseY = 1.3;
+    let camBaseDist = 3;
+    let gazeX = 0;
+    let gazeY = 0;
+    let gazeTargetX = 0;
+    let gazeTargetY = 0;
+    let nextGaze = 1;
+    let headYaw = 0;
+    let headPitch = 0;
+    let nodPhase = -1;
+    let nextNod = 2.5;
 
     const animate = () => {
       frameId = requestAnimationFrame(animate);
+      const dt = Math.min(0.05, clock.getDelta());
       const t = clock.getElapsedTime();
       const speaking = isSpeakingRef.current;
       const listening = isListeningRef.current;
       const mood = emotionRef.current;
 
-      // Respiração
-      const breath = Math.sin(t * 1.35);
-      chest.scale.set(1 + breath * 0.014, 1 + breath * 0.01, 1 + breath * 0.016);
-      chest.position.y = 0.3 + breath * 0.005;
+      if (model) {
 
-      // Transferência de peso
-      const sway = Math.sin(t * 0.6);
-      hips.rotation.z = sway * 0.026;
-      hips.position.x = sway * 0.012;
-      torso.rotation.z = -sway * 0.014;
-      torso.rotation.y = Math.sin(t * 0.45) * 0.03;
-      legL.thighPivot.rotation.z = -sway * 0.01;
-      legR.thighPivot.rotation.z = -sway * 0.01;
+        // Respiração + leve presença
+        const breath = Math.sin(t * 1.25);
+        const sway = Math.sin(t * 0.55);
+        model.position.y = breath * 0.004;
+        model.rotation.z = sway * 0.004;
+        model.rotation.y = Math.sin(t * 0.35) * 0.02;
 
-      // Piscar
-      if (st.blinkPhase < 0 && t > st.blinkAt) st.blinkPhase = 0;
-      let lid = 0;
-      if (st.blinkPhase >= 0) {
-        st.blinkPhase += 0.17;
-        lid = Math.sin(Math.min(Math.PI, st.blinkPhase));
-        if (st.blinkPhase >= Math.PI) {
-          st.blinkPhase = -1;
-          st.blinkAt = t + 1.7 + Math.random() * 3.2;
-          lid = 0;
+        const head = bones['Head'];
+        const neck = bones['Neck'];
+        const spine = bones['Spine2'] ?? bones['Spine1'];
+        const hips = bones['Hips'];
+
+        if (spine && spineRest) {
+          spineEuler.set(0, 0, sway * 0.012);
+          spine.quaternion.copy(spineRest).multiply(tmpQuat2.setFromEuler(spineEuler));
         }
-      }
-      const eyeOpen = Math.max(0.1, 1 - lid * 0.94);
+        if (hips && hipsRest) {
+          hipsEuler.set(0, 0, -sway * 0.01);
+          hips.quaternion.copy(hipsRest).multiply(tmpQuat2.setFromEuler(hipsEuler));
+        }
 
-      // Olhar
-      if (t > st.nextGaze) {
-        st.nextGaze = t + 1.2 + Math.random() * 2.4;
-        const amp = speaking ? 0.18 : 0.85;
-        st.gazeTarget.set((Math.random() - 0.5) * amp, (Math.random() - 0.5) * (speaking ? 0.3 : 0.5));
-      }
-      st.gaze.x = lerp(st.gaze.x, st.gazeTarget.x, 0.055);
-      st.gaze.y = lerp(st.gaze.y, st.gazeTarget.y, 0.055);
+        // Olhar + cabeça
+        if (t > nextGaze) {
+          nextGaze = t + 1.1 + Math.random() * 2.2;
+          const amp = speaking ? 0.5 : 1;
+          gazeTargetX = (Math.random() - 0.5) * amp;
+          gazeTargetY = (Math.random() - 0.5) * 0.5 * amp;
+        }
+        gazeX = lerp(gazeX, gazeTargetX, 0.05);
+        gazeY = lerp(gazeY, gazeTargetY, 0.05);
 
-      [eyeL, eyeR].forEach((eye) => {
-        eye.ball.scale.y = eyeOpen;
-        eye.iris.position.x = st.gaze.x * 0.013;
-        eye.iris.position.y = 0.0 + st.gaze.y * 0.009;
-        eye.eyeGroup.rotation.y = st.gaze.x * 0.14;
-        eye.eyeGroup.rotation.x = st.gaze.y * 0.1;
-      });
+        headYaw = lerp(
+          headYaw,
+          Math.sin(t * (speaking ? 0.9 : 0.35)) * 0.06 +
+            (speaking ? Math.sin(t * 2.1) * 0.03 : 0) +
+            (listening ? 0.05 : 0),
+          0.05
+        );
+        headPitch = lerp(
+          headPitch,
+          Math.sin(t * 0.8) * 0.02 + (speaking ? Math.sin(t * 2.4) * 0.025 : 0) + (listening ? 0.02 : 0),
+          0.05
+        );
 
-      // Cabeça: olha para a câmera, reage e faz micro-acenos
-      const yawTarget =
-        Math.sin(t * (speaking ? 1.9 : 0.55)) * (speaking ? 0.085 : 0.045) + st.gaze.x * 0.24;
-      const pitchTarget =
-        Math.sin(t * 0.85) * 0.022 +
-        (speaking ? Math.sin(t * 2.6) * 0.03 : 0) +
-        (listening ? 0.045 : 0);
-      headPivot.rotation.y = lerp(headPivot.rotation.y, yawTarget, 0.09);
-      headPivot.rotation.x = lerp(headPivot.rotation.x, pitchTarget, 0.09);
-      headPivot.rotation.z = lerp(headPivot.rotation.z, -sway * 0.03 + Math.sin(t * 0.9) * 0.01, 0.06);
+        if (head && headRest) {
+          headEuler.set(headPitch, headYaw, Math.sin(t * 0.7) * 0.02);
+          head.quaternion.copy(headRest).multiply(tmpQuat2.setFromEuler(headEuler));
+        }
+        if (neck && neckRest) {
+          neckEuler.set(headPitch * 0.3, headYaw * 0.35, 0);
+          neck.quaternion.copy(neckRest).multiply(tmpQuat2.setFromEuler(neckEuler));
+        }
 
-      // Aceno de concordância ao ouvir
-      if (listening) {
-        if (st.nodPhase < 0 && t > st.nextNod) st.nodPhase = 0;
-        if (st.nodPhase >= 0) {
-          st.nodPhase += 0.055;
-          headPivot.rotation.x += Math.sin(st.nodPhase * 1.6) * 0.1;
-          if (st.nodPhase > Math.PI) {
-            st.nodPhase = -1;
-            st.nextNod = t + 2.2 + Math.random() * 2.8;
+        // Aceno de concordância ao ouvir
+        if (listening) {
+          if (nodPhase < 0 && t > nextNod) nodPhase = 0;
+          if (nodPhase >= 0 && head && headRest) {
+            nodPhase += dt * 3.6;
+            headEuler.x += Math.sin(nodPhase * 1.8) * 0.09;
+            head.quaternion.copy(headRest).multiply(tmpQuat2.setFromEuler(headEuler));
+            if (nodPhase > Math.PI) {
+              nodPhase = -1;
+              nextNod = t + 2.2 + Math.random() * 2.5;
+            }
           }
         }
+
+        // Braços: micromovimentos sutis a partir da pose de repouso do avatar
+        const gest = speaking ? 1 : 0.35;
+        restBones.forEach(({ bone, rest }) => {
+          const amp = 0.02 + 0.05 * gest;
+          const phase = bone.name.includes('Left') ? 0 : 1.6;
+          const wobble = Math.sin(t * 1.35 + phase) * amp;
+          tmpQuat.setFromAxisAngle(axisZ, wobble);
+          bone.quaternion.copy(rest).multiply(tmpQuat);
+        });
+
+        /* --------------------------- PISCAR / OLHAR -------------------------- */
+        if (blinkPhase < 0 && t > blinkAt) blinkPhase = 0;
+        let blinkVal = 0;
+        if (blinkPhase >= 0) {
+          blinkPhase += dt * 12;
+          blinkVal = Math.sin(Math.min(Math.PI, blinkPhase));
+          if (blinkPhase >= Math.PI) {
+            blinkPhase = -1;
+            blinkAt = t + 1.8 + Math.random() * 3.2;
+            blinkVal = 0;
+          }
+        }
+        setMorph(morphMeshes.face, 'eyeBlinkLeft', blinkVal, 0.55);
+        setMorph(morphMeshes.face, 'eyeBlinkRight', blinkVal, 0.55);
+        setMorph(morphMeshes.eyes, 'eyesClosed', blinkVal, 0.55);
+
+        // Globo ocular segue a direção do olhar
+        setMorph(morphMeshes.eyeLeft, 'eyeLookOutLeft', Math.max(0, gazeX) * 0.6, 0.12);
+        setMorph(morphMeshes.eyeLeft, 'eyeLookInLeft', Math.max(0, -gazeX) * 0.6, 0.12);
+        setMorph(morphMeshes.eyeRight, 'eyeLookInRight', Math.max(0, gazeX) * 0.6, 0.12);
+        setMorph(morphMeshes.eyeRight, 'eyeLookOutRight', Math.max(0, -gazeX) * 0.6, 0.12);
+        setMorph(morphMeshes.eyeLeft, 'eyeLookUpLeft', Math.max(0, -gazeY) * 0.45, 0.12);
+        setMorph(morphMeshes.eyeRight, 'eyeLookUpRight', Math.max(0, -gazeY) * 0.45, 0.12);
+        setMorph(morphMeshes.eyeLeft, 'eyeLookDownLeft', Math.max(0, gazeY) * 0.45, 0.12);
+        setMorph(morphMeshes.eyeRight, 'eyeLookDownRight', Math.max(0, gazeY) * 0.45, 0.12);
+
+        /* --------------------------- EXPRESSÕES ------------------------------- */
+        const browUp = speaking ? 0.16 : mood === 'curious' ? 0.4 : listening ? 0.14 : 0.06;
+        const browWobble = Math.sin(t * 0.9) * 0.05;
+        setMorph(morphMeshes.face, 'browInnerUp', browUp + browWobble, 0.05);
+        setMorph(morphMeshes.face, 'browOuterUpLeft', browUp * 0.8, 0.05);
+        setMorph(morphMeshes.face, 'browOuterUpRight', browUp * 0.8, 0.05);
+
+        const smile = speaking ? 0.16 : 0.32 + Math.sin(t * 0.6) * 0.05;
+        setMorph(morphMeshes.face, 'mouthSmileLeft', smile, 0.06);
+        setMorph(morphMeshes.face, 'mouthSmileRight', smile, 0.06);
+
+        // Piscadinha / aperto de olhos ocasional quando está ouvindo
+        if (!speaking && blinkIdlePhase < 0 && t > blinkIdleAt) blinkIdlePhase = 0;
+        if (blinkIdlePhase >= 0) {
+          blinkIdlePhase += dt * 2.4;
+          const squint = Math.max(0, Math.sin(blinkIdlePhase)) * 0.3;
+          setMorph(morphMeshes.face, 'eyeSquintLeft', squint, 0.2);
+          setMorph(morphMeshes.face, 'eyeSquintRight', squint, 0.2);
+          if (blinkIdlePhase > Math.PI) {
+            blinkIdlePhase = -1;
+            blinkIdleAt = t + 3 + Math.random() * 4;
+          }
+        }
+
+        /* ------------------------------ LIP-SYNC ------------------------------ */
+        if (speaking) {
+          if (timeline.length === 0) startLipSyncRef.current?.();
+          if (timeline.length > 0) {
+            timelineTime += dt;
+            let step = timeline[timelineIndex];
+            while (step && timelineTime > step.duration) {
+              timelineTime -= step.duration;
+              timelineIndex = (timelineIndex + 1) % timeline.length;
+              step = timeline[timelineIndex];
+            }
+            if (step) {
+              const energy = 0.6 + 0.4 * Math.abs(Math.sin(t * 3.4));
+              applyViseme(step.viseme, step.viseme === 'viseme_sil' ? 0 : 0.8 * energy + 0.2);
+            }
+          }
+        } else {
+          silenceAll();
+          timeline = [];
+          timelineIndex = 0;
+          timelineTime = 0;
+        }
       }
 
-      // Sobrancelhas / expressões
-      if (t > st.nextBrow) {
-        st.nextBrow = t + 2.2 + Math.random() * 3;
-        st.browTarget = (Math.random() - 0.4) * 0.016;
-      }
-      st.brow = lerp(st.brow, st.browTarget, 0.05);
-      const moodLift = mood === 'curious' ? 0.016 : 0;
-      browL.position.y = browY + st.brow + moodLift;
-      browR.position.y = browY + st.brow + moodLift;
-      browL.rotation.z = 0.1 + (mood === 'curious' ? 0.1 : 0);
-      browR.rotation.z = -0.1 - (mood === 'curious' ? 0.1 : 0);
+      // Câmera levemente "viva" (como uma webcam de verdade)
+      camera.position.x = Math.sin(t * 0.23) * 0.006;
+      camera.position.y = camBaseY + Math.sin(t * 0.31) * 0.004;
+      camera.position.z = camBaseDist + Math.sin(t * 0.19) * 0.012;
+      camera.lookAt(camera.position.x * 0.5, camBaseY, 0);
 
-      // Lip-sync
-      let targetMouth = 0;
-      if (speaking) {
-        const wave = Math.sin(t * 13.1) * 0.55 + Math.sin(t * 19.3) * 0.3 + Math.sin(t * 7.7) * 0.15;
-        const gate = 0.45 + 0.55 * Math.max(0, Math.sin(t * 2.6));
-        targetMouth = Math.min(1, Math.max(0.06, Math.abs(wave) * gate * 1.6));
-      }
-      st.mouth = lerp(st.mouth, targetMouth, speaking ? 0.45 : 0.18);
-      cavity.scale.y = 0.16 + st.mouth * 1.3;
-      cavity.scale.x = 1.2 - st.mouth * 0.1;
-      lowerLip.position.y = -0.014 - st.mouth * 0.05;
-      upperLip.position.y = 0.004 + st.mouth * 0.007;
-      mouthGroup.scale.x = 1 + st.mouth * 0.1;
-
-      // Gestos de braço/ombro
-      const gestureAmp = speaking ? 0.1 : 0.028;
-      st.gesture = lerp(st.gesture, speaking ? 1 : 0.25, 0.05);
-      const g = Math.sin(t * 1.7) * gestureAmp * st.gesture;
-      armL.shoulder.rotation.z = -0.1 - Math.abs(g) * 0.4;
-      armR.shoulder.rotation.z = 0.1 + Math.abs(g) * 0.4;
-      armL.shoulder.rotation.x = Math.sin(t * 0.8) * 0.03;
-      armR.shoulder.rotation.x = Math.sin(t * 0.8 + 1.1) * 0.03;
-      armL.elbow.rotation.x = lerp(armL.elbow.rotation.x, -0.14 + Math.max(0, Math.sin(t * 1.6)) * 0.32 * st.gesture, 0.06);
-      armR.elbow.rotation.x = lerp(armR.elbow.rotation.x, -0.14 + Math.max(0, Math.sin(t * 1.6 + 1.4)) * 0.28 * st.gesture, 0.06);
-      armL.hand.rotation.z = Math.sin(t * 1.1) * 0.1;
-      armR.hand.rotation.z = -Math.sin(t * 1.1 + 0.7) * 0.1;
-
-      // Cabelo com inércia
-      hairGroup.rotation.z = -headPivot.rotation.y * 0.14;
-      hairGroup.rotation.x = Math.sin(t * 1.1) * 0.01;
-
-      // Colar acompanha a respiração
-      necklace.rotation.x = Math.PI / 2.35 + breath * 0.02;
-
+      bokehGroup.rotation.y = Math.sin(t * 0.12) * 0.05;
       renderer.render(scene, camera);
     };
 
@@ -572,6 +507,7 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
     window.addEventListener('resize', frameCamera);
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(frameId);
       resizeObserver.disconnect();
       window.removeEventListener('resize', frameCamera);
@@ -579,8 +515,19 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
         const mesh = obj as THREE.Mesh;
         if (mesh.geometry) mesh.geometry.dispose();
         const mat = mesh.material as THREE.Material | THREE.Material[] | undefined;
-        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-        else if (mat) mat.dispose();
+        if (Array.isArray(mat)) {
+          mat.forEach((m) => {
+            Object.values(m).forEach((v) => {
+              if (v && (v as THREE.Texture).isTexture) (v as THREE.Texture).dispose();
+            });
+            m.dispose();
+          });
+        } else if (mat) {
+          Object.values(mat).forEach((v) => {
+            if (v && (v as THREE.Texture).isTexture) (v as THREE.Texture).dispose();
+          });
+          mat.dispose();
+        }
       });
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
@@ -590,12 +537,12 @@ export const Avatar3D: React.FC<Avatar3DProps> = ({
   }, []);
 
   return (
-    <div className="w-full h-full relative overflow-hidden bg-[radial-gradient(ellipse_at_50%_30%,#4a1220_0%,#2a0b1a_45%,#0b0710_100%)]">
+    <div className="w-full h-full relative overflow-hidden bg-[radial-gradient(ellipse_at_50%_28%,#5a1a2c_0%,#2b1020_42%,#0a0710_100%)]">
       <div ref={containerRef} className="w-full h-full" />
 
-      {/* Vinheta de câmera para clima de videochamada */}
-      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_50%_45%,transparent_40%,rgba(3,7,18,0.7)_100%)]" />
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-slate-950/85 to-transparent" />
+      {/* Vinheta de webcam */}
+      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_50%_42%,transparent_38%,rgba(3,7,18,0.78)_100%)]" />
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-slate-950/90 via-slate-950/30 to-transparent" />
     </div>
   );
 };
